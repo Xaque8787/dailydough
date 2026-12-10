@@ -114,6 +114,46 @@ def parse_starts_at(starts_at):
     return start_date.astimezone(tz)
 
 
+_CRON_DAY_NAMES = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat']
+
+
+def _cron_day_value(token):
+    token = token.lower()
+    if token in _CRON_DAY_NAMES:
+        return _CRON_DAY_NAMES.index(token)
+    if token.isdigit() and 0 <= int(token) <= 7:
+        return int(token)
+    raise ValueError(f"Invalid day of week: {token!r}")
+
+
+def _cron_day_of_week(field):
+    # APScheduler 3.x numbers weekdays 0=Monday; standard cron uses 0/7=Sunday, so translate to names.
+    if field == '*':
+        return '*'
+    days = set()
+    for part in field.split(','):
+        base, _, step = part.partition('/')
+        step = int(step) if step else 1
+        if step <= 0:
+            raise ValueError(f"Invalid day of week step: {part!r}")
+        if base == '*':
+            start, end = 0, 6
+        elif '-' in base:
+            lo, hi = base.split('-', 1)
+            start, end = _cron_day_value(lo), _cron_day_value(hi)
+            if start > end:
+                raise ValueError(f"Invalid day of week range: {part!r}")
+        else:
+            start = _cron_day_value(base)
+            end = 6 if step > 1 else start
+        days.update(d % 7 for d in range(start, end + 1, step))
+    if not days:
+        raise ValueError(f"Invalid day of week: {field!r}")
+    if len(days) == 7:
+        return '*'
+    return ','.join(_CRON_DAY_NAMES[d] for d in sorted(days, key=lambda d: (d + 6) % 7))
+
+
 def build_trigger(schedule_type, cron_expression=None, interval_value=None, interval_unit=None, starts_at=None):
     if schedule_type == 'cron':
         parts = (cron_expression or '').split()
@@ -124,7 +164,7 @@ def build_trigger(schedule_type, cron_expression=None, interval_value=None, inte
             hour=parts[1],
             day=parts[2],
             month=parts[3],
-            day_of_week=parts[4],
+            day_of_week=_cron_day_of_week(parts[4]),
             timezone=tz
         )
 
