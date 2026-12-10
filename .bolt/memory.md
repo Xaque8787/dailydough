@@ -14,20 +14,19 @@
 
 - UI has a "create/edit task" modal with a schedule preview showing upcoming run times; preview is server-computed.
 - Dedicated scheduled tasks page shows task cards with next-run times.
-- Preview correctness is the reference behavior; scheduler/card display must match it — now unified via shared logic.
+- Preview correctness is the reference behavior; scheduler/card display must match it — unified via shared logic.
 
 ## Decisions, constraints & rationale
 
 - Architecture: APScheduler-based scheduler; preview logic (`get_next_run_times`) shared by modal preview, create/edit routes, and job registration. Two storage layers: `scheduled_tasks` table (source of truth, incl. cached `next_run_at`) and APScheduler's `jobs.db` (derived pickled jobs). `load_scheduled_tasks()` rebuilds jobs from the table on every startup.
-- **DST drift fix (implemented):** interval trigger now reuses preview's re-localization (DST-aware) logic; task card, modal preview, and actual runs all share one calculation. Hardcoded `America/Los_Angeles` removed — scheduler reads configured `TZ` (prod still LA). Applied via custom trigger approach (not cron conversion, which isn't equivalent for N-day/N-week intervals).
-- **Testing:** validated against both 2026 DST transitions (22/23 checks pass): same-clock-time stability for daily/3-day/2-week intervals; spring-forward skips hour (2:30→3:30); fall-back runs once; hourly/minute spacing exact; preview matches scheduler; invalid schedules show empty preview; persistence round-trips. Sandbox used newer SQLAlchemy (2.0.25 incompatible with sandbox Python) — app unaffected.
-- **Known open bug (pre-existing, diagnosed, not fixed):** cron weekday field off-by-one vs. user expectation — form example "0 9 * * 1" (intended Monday) actually fires Tuesday; positional `1` = Tuesday in the library. Unrelated to DST fix. Fix options: remap weekday numbers or update example text — awaiting user choice.
-- **Migration (settled):** no data migration needed — restart rebuilds jobs from table; `next_run_at` self-corrects via `sync_next_run_times()`. Accepted risk: stale pickled jobs may fire once during upgrade window (startup-order change or one-time `jobs.db` clear declined/deferred).
+- **DST drift fix (implemented):** interval trigger reuses preview's re-localization (DST-aware) logic; task card, modal preview, and actual runs share one calculation. Hardcoded `America/Los_Angeles` removed — scheduler reads configured `TZ` (prod still LA). Custom trigger approach chosen over cron conversion (not equivalent for N-day/N-week intervals).
+- **Cron weekday off-by-one fix (implemented):** cron weekday field now follows standard convention (0 or 7 = Sunday, 1 = Monday … 6 = Saturday) via a translator that converts the weekday position to explicit day names before handing to the library, eliminating numbering ambiguity. Form example "0 9 * * 1" now correctly runs Mondays.
+- **Testing:** validated against both 2026 DST transitions (22/23 checks pass) for interval logic; 21/21 checks pass for weekday fix (single days, ranges/weekdays-only, lists, day names like "mon", every-other-day patterns, invalid weekday rejection, DST stability for Monday tasks).
+- **Migration (settled):** no data migration needed — restart rebuilds jobs from table; `next_run_at` self-corrects via `sync_next_run_times()`. Accepted risk: stale pickled jobs may fire once during upgrade window.
 - Missed-run misfire grace window (7 days) left unchanged; tightening to minutes remains an optional future change.
-- Release-note candidates: users who manually shifted start times by an hour to compensate must revert (`updated_at` may help spot candidates).
+- Release-note candidates: (a) users who manually shifted start times by an hour to compensate for the DST bug must revert; (b) users who entered weekday numbers under the old off-by-one behavior (e.g. typed 0 expecting Monday) must update to standard numbers or tasks will run a day earlier. Restart applies both fixes to existing tasks.
 
 ## Open questions & assumptions
 
-- Cron weekday off-by-one: fix numbers or update form example text? (user choice pending)
 - Confirm production `TZ` is actually LA — if not, deployed TZ fix shifts interval task times visibly.
-- Confirm whether any users applied manual workaround times.
+- Confirm whether any users applied manual workaround times or nonstandard weekday numbers (release-note candidates above).
