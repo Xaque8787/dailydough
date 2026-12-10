@@ -9,7 +9,7 @@ import json
 from app.database import get_db, SessionLocal
 from app.models import User, Employee, BackupProvider
 from app.auth.jwt_handler import get_current_user
-from app.scheduler import scheduler, get_next_run_times
+from app.scheduler import scheduler, get_next_run_times, build_trigger
 from app.services.scheduler_tasks import run_tip_report_task, run_daily_balance_report_task, run_employee_tip_report_task, run_backup_task, run_cloud_backup_task
 
 router = APIRouter()
@@ -632,10 +632,6 @@ def add_job_to_scheduler(
     cloud_provider_id=None
 ):
     """Add a job to the APScheduler"""
-    from apscheduler.triggers.cron import CronTrigger
-    from apscheduler.triggers.interval import IntervalTrigger
-    import pytz
-
     job_id = f"task_{task_id}"
 
     print(f"  → Adding job {job_id} to scheduler (type: {task_type}, schedule: {schedule_type})")
@@ -662,35 +658,7 @@ def add_job_to_scheduler(
     else:
         raise ValueError(f"Unknown task type: {task_type}")
 
-    if schedule_type == "cron":
-        import os
-        TIMEZONE = os.getenv('TZ', 'America/Los_Angeles')
-        tz = pytz.timezone(TIMEZONE)
-        parts = cron_expression.split()
-        trigger = CronTrigger(
-            minute=parts[0],
-            hour=parts[1],
-            day=parts[2],
-            month=parts[3],
-            day_of_week=parts[4],
-            timezone=tz
-        )
-    elif schedule_type == "interval":
-        kwargs = {interval_unit: interval_value}
-
-        if starts_at:
-            if isinstance(starts_at, str):
-                tz = pytz.timezone('America/Los_Angeles')
-                start_date = datetime.fromisoformat(starts_at.replace('Z', '+00:00'))
-                if start_date.tzinfo is None:
-                    start_date = tz.localize(start_date)
-                else:
-                    start_date = start_date.astimezone(tz)
-                kwargs['start_date'] = start_date
-
-        trigger = IntervalTrigger(**kwargs)
-    else:
-        raise ValueError(f"Unknown schedule type: {schedule_type}")
+    trigger = build_trigger(schedule_type, cron_expression, interval_value, interval_unit, starts_at)
 
     scheduler.add_job(
         job_func,

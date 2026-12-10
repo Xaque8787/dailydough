@@ -1,7 +1,11 @@
 import os
+import math
 import pytz
 from datetime import datetime, timedelta
 from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.base import BaseTrigger
+from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
 from apscheduler.executors.pool import ThreadPoolExecutor
 from sqlalchemy import text
@@ -33,120 +37,174 @@ scheduler = BackgroundScheduler(
     timezone=tz
 )
 
-def get_next_run_times(schedule_type, cron_expression=None, interval_value=None, interval_unit=None, starts_at=None, count=5):
-    """
-    Calculate the next N run times for a schedule.
-
-    Args:
-        schedule_type: 'cron' or 'interval'
-        cron_expression: Cron expression string (for cron schedules)
-        interval_value: Interval value (for interval schedules)
-        interval_unit: 'minutes', 'hours', 'days', 'weeks' (for interval schedules)
-        starts_at: Starting datetime for interval schedules (optional, defaults to now)
-        count: Number of next run times to calculate
-
-    Returns:
-        List of datetime objects representing next run times
-    """
-    from apscheduler.triggers.cron import CronTrigger
-    from apscheduler.triggers.interval import IntervalTrigger
-
-    now = datetime.now(tz)
-    next_runs = []
-
+def _localize_wall_clock(naive, timezone):
     try:
-        if schedule_type == 'cron':
-            parts = cron_expression.split()
-            if len(parts) != 5:
-                return []
+        return timezone.localize(naive, is_dst=None)
+    except pytz.NonExistentTimeError:
+        # Spring-forward gap: shift forward past the missing hour
+        return timezone.normalize(timezone.localize(naive, is_dst=False))
+    except pytz.AmbiguousTimeError:
+        # Fall-back overlap: use the second occurrence so the run happens once
+        return timezone.localize(naive, is_dst=False)
 
-            # Create trigger in user's timezone (respects TZ environment variable)
-            trigger = CronTrigger(
-                minute=parts[0],
-                hour=parts[1],
-                day=parts[2],
-                month=parts[3],
-                day_of_week=parts[4],
-                timezone=tz
-            )
 
-            # Calculate next runs by advancing the reference time properly
-            reference_time = now
+class WallClockIntervalTrigger(BaseTrigger):
+    """Fires every N days/weeks at the same local wall-clock time across DST changes."""
 
-            for _ in range(count):
-                next_run = trigger.get_next_fire_time(None, reference_time)
-                if next_run:
-                    next_runs.append(next_run)
-                    # Advance reference time to just after the found run
-                    # Use 1 minute increment and normalize to handle DST transitions
-                    reference_time = tz.normalize(next_run + timedelta(minutes=1))
-                else:
-                    break
+    # Pickled into the job store: keep this class at app.scheduler.WallClockIntervalTrigger
 
-        elif schedule_type == 'interval':
-            # Parse start date
-            if starts_at:
-                if isinstance(starts_at, str):
-                    start_date = datetime.fromisoformat(starts_at.replace('Z', '+00:00'))
-                    if start_date.tzinfo is None:
-                        start_date = tz.localize(start_date)
-                    else:
-                        start_date = start_date.astimezone(tz)
-                else:
-                    start_date = starts_at
-            else:
-                start_date = now
+    def __init__(self, interval, start_date, timezone):
+        self.timezone = timezone
+        self.interval = interval
+        self.anchor_naive = start_date.astimezone(timezone).replace(tzinfo=None)
+        self.jitter = None
 
-            # Convert weeks to days for consistent intervals
-            if interval_unit == 'weeks':
-                delta_kwargs = {'days': interval_value * 7}
-            elif interval_unit == 'days':
-                delta_kwargs = {'days': interval_value}
-            elif interval_unit == 'hours':
-                delta_kwargs = {'hours': interval_value}
-            elif interval_unit == 'minutes':
-                delta_kwargs = {'minutes': interval_value}
-            else:
-                delta_kwargs = {interval_unit: interval_value}
+    def _occurrence(self, n):
+        return _localize_wall_clock(self.anchor_naive + self.interval * n, self.timezone)
 
-            # Manually calculate next runs to properly handle DST
-            current = start_date
-            interval_delta = timedelta(**delta_kwargs)
+    def _local_naive(self, dt):
+        return dt.astimezone(self.timezone).replace(tzinfo=None)
 
-            # Skip past occurrences to find the next future run
-            while current <= now:
-                if interval_unit in ['days', 'weeks']:
-                    naive_current = current.replace(tzinfo=None)
-                    naive_next = naive_current + interval_delta
-                    try:
-                        current = tz.localize(naive_next, is_dst=None)
-                    except:
-                        current = tz.localize(naive_next, is_dst=False)
-                else:
-                    current = current + interval_delta
+    def get_next_fire_time(self, previous_fire_time, now):
+        if previous_fire_time:
+            elapsed = self._local_naive(previous_fire_time) - self.anchor_naive
+            n = round(elapsed / self.interval)
+            return self._occurrence(n + 1)
 
-            # Now collect the next N future runs
-            for i in range(count):
-                next_runs.append(current)
-                # For day/week intervals, add to naive time then re-localize to preserve wall clock time
-                if interval_unit in ['days', 'weeks']:
-                    naive_current = current.replace(tzinfo=None)
-                    naive_next = naive_current + interval_delta
-                    try:
-                        # Try to localize, handling ambiguous/non-existent times
-                        current = tz.localize(naive_next, is_dst=None)
-                    except:
-                        # If time doesn't exist (DST spring forward), use DST=False
-                        current = tz.localize(naive_next, is_dst=False)
-                else:
-                    # For hours/minutes, use timezone-aware arithmetic
-                    current = current + interval_delta
+        if now <= self._occurrence(0):
+            return self._occurrence(0)
 
+        n = max(0, math.floor((self._local_naive(now) - self.anchor_naive) / self.interval))
+        candidate = self._occurrence(n)
+        while candidate < now:
+            n += 1
+            candidate = self._occurrence(n)
+        return candidate
+
+    def __getstate__(self):
+        return {
+            'version': 1,
+            'timezone': self.timezone.zone,
+            'interval_seconds': self.interval.total_seconds(),
+            'anchor_naive': self.anchor_naive,
+        }
+
+    def __setstate__(self, state):
+        self.timezone = pytz.timezone(state['timezone'])
+        self.interval = timedelta(seconds=state['interval_seconds'])
+        self.anchor_naive = state['anchor_naive']
+        self.jitter = None
+
+    def __str__(self):
+        return f"wall_clock_interval[{self.interval} @ {self.anchor_naive.strftime('%H:%M')} {self.timezone.zone}]"
+
+    def __repr__(self):
+        return f"<WallClockIntervalTrigger (interval={self.interval!r}, anchor='{self.anchor_naive.isoformat()}', timezone='{self.timezone.zone}')>"
+
+
+def parse_starts_at(starts_at):
+    if not starts_at:
+        return None
+    if isinstance(starts_at, str):
+        start_date = datetime.fromisoformat(starts_at.replace('Z', '+00:00'))
+    else:
+        start_date = starts_at
+    if start_date.tzinfo is None:
+        return tz.localize(start_date)
+    return start_date.astimezone(tz)
+
+
+_CRON_DAY_NAMES = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat']
+
+
+def _cron_day_value(token):
+    token = token.lower()
+    if token in _CRON_DAY_NAMES:
+        return _CRON_DAY_NAMES.index(token)
+    if token.isdigit() and 0 <= int(token) <= 7:
+        return int(token)
+    raise ValueError(f"Invalid day of week: {token!r}")
+
+
+def _cron_day_of_week(field):
+    # APScheduler 3.x numbers weekdays 0=Monday; standard cron uses 0/7=Sunday, so translate to names.
+    if field == '*':
+        return '*'
+    days = set()
+    for part in field.split(','):
+        base, _, step = part.partition('/')
+        step = int(step) if step else 1
+        if step <= 0:
+            raise ValueError(f"Invalid day of week step: {part!r}")
+        if base == '*':
+            start, end = 0, 6
+        elif '-' in base:
+            lo, hi = base.split('-', 1)
+            start, end = _cron_day_value(lo), _cron_day_value(hi)
+            if start > end:
+                raise ValueError(f"Invalid day of week range: {part!r}")
+        else:
+            start = _cron_day_value(base)
+            end = 6 if step > 1 else start
+        days.update(d % 7 for d in range(start, end + 1, step))
+    if not days:
+        raise ValueError(f"Invalid day of week: {field!r}")
+    if len(days) == 7:
+        return '*'
+    return ','.join(_CRON_DAY_NAMES[d] for d in sorted(days, key=lambda d: (d + 6) % 7))
+
+
+def build_trigger(schedule_type, cron_expression=None, interval_value=None, interval_unit=None, starts_at=None):
+    if schedule_type == 'cron':
+        parts = (cron_expression or '').split()
+        if len(parts) != 5:
+            raise ValueError(f"Invalid cron expression: {cron_expression!r}")
+        return CronTrigger(
+            minute=parts[0],
+            hour=parts[1],
+            day=parts[2],
+            month=parts[3],
+            day_of_week=_cron_day_of_week(parts[4]),
+            timezone=tz
+        )
+
+    if schedule_type == 'interval':
+        if interval_unit not in ('minutes', 'hours', 'days', 'weeks'):
+            raise ValueError(f"Unknown interval unit: {interval_unit}")
+        if not interval_value or int(interval_value) <= 0:
+            raise ValueError("Interval value must be a positive number")
+        interval_value = int(interval_value)
+        start_date = parse_starts_at(starts_at)
+
+        if interval_unit in ('days', 'weeks'):
+            days = interval_value * 7 if interval_unit == 'weeks' else interval_value
+            interval = timedelta(days=days)
+            if start_date is None:
+                start_date = datetime.now(tz) + interval
+            return WallClockIntervalTrigger(interval, start_date, tz)
+
+        kwargs = {interval_unit: interval_value, 'timezone': tz}
+        if start_date is not None:
+            kwargs['start_date'] = start_date
+        return IntervalTrigger(**kwargs)
+
+    raise ValueError(f"Unknown schedule type: {schedule_type}")
+
+
+def get_next_run_times(schedule_type, cron_expression=None, interval_value=None, interval_unit=None, starts_at=None, count=5):
+    """Return the next N run times, computed by the same trigger the scheduler uses."""
+    try:
+        trigger = build_trigger(schedule_type, cron_expression, interval_value, interval_unit, starts_at)
+        next_runs = []
+        fire = trigger.get_next_fire_time(None, datetime.now(tz))
+        while fire and len(next_runs) < count:
+            next_runs.append(fire)
+            # Passing fire as "now" makes CronTrigger search strictly after it
+            fire = trigger.get_next_fire_time(fire, fire)
+        return next_runs
     except Exception as e:
         print(f"Error calculating next run times: {e}")
         return []
-
-    return next_runs
 
 def cleanup_old_executions(task_id, keep_count=7):
     """
